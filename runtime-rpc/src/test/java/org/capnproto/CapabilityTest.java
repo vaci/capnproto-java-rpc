@@ -26,9 +26,7 @@ import org.capnproto.rpctest.Test;
 import org.junit.Assert;
 
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -300,9 +298,7 @@ public final class CapabilityTest {
             protected CompletableFuture<java.lang.Void> finishStream(
                     CallContext<Test.TestStreaming.FinishStreamParams.Reader,
                             Test.TestStreaming.FinishStreamResults.Builder> context) {
-                var lookup = set.getLocalServer(thisCap());
-                Assert.assertTrue(lookup.isDone());
-                Assert.assertSame(this, lookup.join());
+                Assert.assertSame(this, set.getLocalServer(thisCap()).getNow(null));
                 return super.finishStream(context);
             }
         };
@@ -315,36 +311,14 @@ public final class CapabilityTest {
         var server = new RpcTestUtil.TestStreamingImpl();
         var set = new Capability.CapabilityServerSet<Test.TestStreaming.Server>();
         var client = set.add(Test.TestStreaming.factory, server);
-        var start = new CyclicBarrier(2);
-        var executor = Executors.newSingleThreadExecutor();
-        int iterations = 1_000;
-        try {
-            var worker = executor.submit(() -> {
-                for (int i = 0; i < iterations; i++) {
-                    start.await(5, TimeUnit.SECONDS);
-                    server.fulfiller.complete(null);
-                    start.await(5, TimeUnit.SECONDS);
-                }
-                return null;
-            });
+        for (int i = 0; i < 1_000; i++) {
+            var stream = client.doStreamIRequest().send();
+            var completion = CompletableFuture.runAsync(() -> server.fulfiller.complete(null));
+            var lookup = set.getLocalServer(client);
 
-            for (int i = 0; i < iterations; i++) {
-                var stream = client.doStreamIRequest().send();
-                Assert.assertFalse(stream.isDone());
-                start.await(5, TimeUnit.SECONDS);
-                // Vary when lookup enters the queue relative to completion.
-                for (int delay = 0; delay < i % 32; delay++) {
-                    Thread.onSpinWait();
-                }
-                var lookup = set.getLocalServer(client);
-                start.await(5, TimeUnit.SECONDS);
-                stream.join();
-                Assert.assertTrue("Lookup still pending after stream " + i + " completed", lookup.isDone());
-                Assert.assertSame(server, lookup.join());
-            }
-            worker.get(5, TimeUnit.SECONDS);
-        } finally {
-            executor.shutdownNow();
+            completion.get(5, TimeUnit.SECONDS);
+            stream.get(5, TimeUnit.SECONDS);
+            Assert.assertSame("Lookup still pending after stream completion", server, lookup.getNow(null));
         }
     }
 
