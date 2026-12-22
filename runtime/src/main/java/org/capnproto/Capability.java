@@ -4,6 +4,7 @@ import java.io.FileDescriptor;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
 
 import static org.capnproto.ClientHook.BROKEN_CAPABILITY_BRAND;
 import static org.capnproto.ClientHook.NULL_CAPABILITY_BRAND;
@@ -175,7 +176,10 @@ public final class Capability {
 
             private CompletableFuture<java.lang.Void> resolveTask;
             private ClientHook resolved;
-            private boolean blocked = false;
+            // Protects the streaming state and the queue of calls and lookups.
+            private final Object callLock = new Object();
+            private int activeStreams;
+            private Thread dispatchThread;
             private Throwable brokenException;
             private final Queue<Runnable> blockedCalls = new ArrayDeque<>();
             private final CapabilityServerSet<T> capServerSet;
@@ -217,23 +221,8 @@ public final class Capability {
                 //
                 // As the Java implementation doesn't (currently) have an evalLater() call, we obtain a promise
                 // from the CallContextHook that will be completed by QueuedClient when appropriate.
-                var promise = ctx.releaseCall().thenCompose(void_ -> {
-                    if (blocked) {
-                        var blockedCall = new CompletableFuture<java.lang.Void>();
-                        this.blockedCalls.add(() -> callInternal(interfaceId, methodId, ctx).whenComplete((result, exc) -> {
-                            if (exc == null) {
-                                blockedCall.complete(result);
-                            }
-                            else {
-                                blockedCall.completeExceptionally(exc);
-                            }
-                        }));
-                        return blockedCall;
-                    }
-                    else {
-                        return this.callInternal(interfaceId, methodId, ctx);
-                    }
-                });
+                var promise = ctx.releaseCall().thenCompose(void_ ->
+                        whenUnblocked(() -> callInternal(interfaceId, methodId, ctx)));
 
                 var pipelinePromise = promise.thenApply(x -> {
                     ctx.releaseParams();
@@ -271,22 +260,74 @@ public final class Capability {
                 return BRAND;
             }
 
-            void unblock() {
-                this.blocked = false;
-                while (!this.blocked) {
-                    if (this.blockedCalls.isEmpty()) {
-                        break;
+            private <R> CompletableFuture<R> whenUnblocked(Supplier<CompletableFuture<R>> operation) {
+                boolean startDrain;
+                var currentThread = Thread.currentThread();
+                synchronized (this.callLock) {
+                    // Preserve synchronous reentry when there is no stream or queued work.
+                    if (this.activeStreams != 0 || !this.blockedCalls.isEmpty()
+                            || (this.dispatchThread != null && this.dispatchThread != currentThread)) {
+                        var pending = new CompletableFuture<R>();
+                        this.blockedCalls.add(() -> {
+                            try {
+                                operation.get().whenComplete((value, exc) -> {
+                                    if (exc == null) {
+                                        pending.complete(value);
+                                    } else {
+                                        pending.completeExceptionally(exc);
+                                    }
+                                });
+                            } catch (Throwable exc) {
+                                pending.completeExceptionally(exc);
+                            }
+                        });
+                        return pending;
                     }
-                    var call = this.blockedCalls.remove();
+                    startDrain = this.dispatchThread == null;
+                    this.dispatchThread = currentThread;
+                }
+                try {
+                    return operation.get();
+                } finally {
+                    if (startDrain) {
+                        this.drainBlockedCalls();
+                    }
+                }
+            }
+
+            private void drainBlockedCalls() {
+                // Run server code and future continuations outside the lock.
+                for (;;) {
+                    Runnable call;
+                    synchronized (this.callLock) {
+                        if (this.activeStreams != 0 || (call = this.blockedCalls.poll()) == null) {
+                            this.dispatchThread = null;
+                            return;
+                        }
+                    }
                     call.run();
                 }
             }
 
-            CompletableFuture<java.lang.Void> callInternal(long interfaceId, short methodId, CallContextHook ctx) {
-                assert !this.blocked;
+            private void finishStreaming(Throwable exc) {
+                synchronized (this.callLock) {
+                    if (exc != null) {
+                        this.brokenException = exc;
+                    }
+                    --this.activeStreams;
+                    if (this.activeStreams != 0 || this.dispatchThread != null || this.blockedCalls.isEmpty()) {
+                        return;
+                    }
+                    this.dispatchThread = Thread.currentThread();
+                }
+                this.drainBlockedCalls();
+            }
 
-                if (this.brokenException != null) {
-                    return CompletableFuture.failedFuture(this.brokenException);
+            private CompletableFuture<java.lang.Void> callInternal(long interfaceId, short methodId, CallContextHook ctx) {
+                synchronized (this.callLock) {
+                    if (this.brokenException != null) {
+                        return CompletableFuture.failedFuture(this.brokenException);
+                    }
                 }
 
                 var result = dispatchCall(
@@ -296,27 +337,17 @@ public final class Capability {
                     return result.promise;
                 }
                 else {
-                    this.blocked = true;
-                    return result.promise.whenComplete((void_, exc) -> {
-                        if (exc != null) {
-                            this.brokenException = exc;
-                        }
-                        this.unblock();
-                    });
+                    synchronized (this.callLock) {
+                        ++this.activeStreams;
+                    }
+                    return result.promise.whenComplete((void_, exc) -> this.finishStreaming(exc));
                 }
             }
 
             public CompletableFuture<T> getLocalServer(CapabilityServerSet<T> capServerSet) {
                 if (this.capServerSet == capServerSet) {
-                    if (this.blocked) {
-                        var promise = new CompletableFuture<T>();
-                        var server = (T)Server.this;
-                        this.blockedCalls.add(() -> promise.complete(server));
-                        return promise;
-                    }
-
                     var server = (T)Server.this;
-                    return CompletableFuture.completedFuture(server);
+                    return this.whenUnblocked(() -> CompletableFuture.completedFuture(server));
                 }
                 return null;
             }
