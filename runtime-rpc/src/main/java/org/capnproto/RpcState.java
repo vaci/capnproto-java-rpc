@@ -885,7 +885,7 @@ final class RpcState<VatId> {
                 }
 
                 var embargoId = ctx.getSenderLoopback();
-                var rpcTarget = (RpcClient) target;
+                var rpcTarget = (RpcState<?>.RpcClient) target;
 
                 Callable<java.lang.Void> sendDisembargo = () -> {
                     if (isDisconnected()) {
@@ -972,7 +972,7 @@ final class RpcState<VatId> {
         }
 
         if (inner.getBrand() == this) {
-            return ((RpcClient) inner).writeDescriptor(descriptor, fds);
+            return ((RpcState<?>.RpcClient) inner).writeDescriptor(descriptor, fds);
         }
 
         Export export;
@@ -1226,7 +1226,7 @@ final class RpcState<VatId> {
         // request was sent.  Now the request has to be redirected to the new target instead.
 
         return cap.getBrand() == this
-                ? ((RpcClient)cap).writeTarget(target)
+                ? ((RpcState<?>.RpcClient) cap).writeTarget(target)
                 : cap;
     }
 
@@ -1280,7 +1280,7 @@ final class RpcState<VatId> {
         }
 
         if (client.getBrand() == this) {
-            return ((RpcClient)client).getInnermostClient();
+            return ((RpcState<?>.RpcClient) client).getInnermostClient();
         }
 
         return client;
@@ -1462,7 +1462,7 @@ final class RpcState<VatId> {
                 // The tail call is headed towards the peer that called us in the first place, so we can
                 // optimize out the return trip.
 
-                var tailInfo = ((RpcRequest)request).tailSend();
+                var tailInfo = ((RpcState<?>.RpcRequest) request).tailSend();
                 if (tailInfo != null) {
                     if (isFirstResponder()) {
                         if (isConnected()) {
@@ -1519,7 +1519,7 @@ final class RpcState<VatId> {
 
             int[] exports = null;
             try {
-                exports = ((RpcServerResponseImpl) response).send();
+                exports = ((RpcState<?>.RpcServerResponseImpl) response).send();
             } catch (Throwable exc) {
                 this.responseSent = false;
                 sendErrorReturn(exc);
@@ -1892,7 +1892,7 @@ final class RpcState<VatId> {
 
     private void cleanupReferences() {
         while (true) {
-            var disposer = (ImportDisposer)this.importRefs.poll();
+            var disposer = (RpcState<?>.ImportDisposer) this.importRefs.poll();
             if (disposer == null) {
                 break;
             }
@@ -1900,7 +1900,7 @@ final class RpcState<VatId> {
         }
 
         while (true) {
-            var disposer = (QuestionDisposer)this.questionRefs.poll();
+            var disposer = (RpcState<?>.QuestionDisposer) this.questionRefs.poll();
             if (disposer == null) {
                 break;
             }
@@ -2016,10 +2016,10 @@ final class RpcState<VatId> {
                 // We resolved to some other RPC capability hosted by the same peer.
                 var promise = replacement.whenMoreResolved();
                 if (promise != null) {
-                    var other = (PromiseClient) replacement;
+                    var other = (RpcState<?>.PromiseClient) replacement;
                     while (other.resolutionType == ResolutionType.MERGED) {
                         replacement = other.cap;
-                        other = (PromiseClient) replacement;
+                        other = (RpcState<?>.PromiseClient) replacement;
                         assert replacement.getBrand() == replacementBrand;
                     }
 
