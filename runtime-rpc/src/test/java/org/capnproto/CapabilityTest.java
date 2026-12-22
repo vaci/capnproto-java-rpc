@@ -290,6 +290,23 @@ public final class CapabilityTest {
     }
 
     @org.junit.Test
+    public void testCapabilityServerSetLookupWaitsForStreamingCall() {
+        var set = new Capability.CapabilityServerSet<Test.TestStreaming.Server>();
+        var server = new RpcTestUtil.TestStreamingImpl();
+        var client = set.add(Test.TestStreaming.factory, server);
+        var stream = client.doStreamIRequest().send();
+        Assert.assertNotNull(server.fulfiller);
+
+        var local = set.getLocalServer(client);
+        Assert.assertFalse(local.isDone());
+
+        server.fulfiller.complete(null);
+        stream.join();
+        Assert.assertTrue(local.isDone());
+        Assert.assertSame(server, local.join());
+    }
+
+    @org.junit.Test
     public void testCapabilityServerSet() {
         var set1 = new Capability.CapabilityServerSet<Test.TestInterface.Server>();
         var set2 = new Capability.CapabilityServerSet<Test.TestInterface.Server>();

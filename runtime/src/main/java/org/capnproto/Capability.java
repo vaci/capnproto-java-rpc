@@ -1,6 +1,7 @@
 package org.capnproto;
 
 import java.io.FileDescriptor;
+import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -164,29 +165,24 @@ public final class Capability {
         private ClientHook hook;
 
         ClientHook makeLocalClient() {
-            return new LocalClient<>();
+            var client = new LocalClient();
+            client.startPathShortening();
+            return client;
         }
 
-        <T extends Server> ClientHook makeLocalClient(CapabilityServerSet<T> capServerSet) {
-            return new LocalClient<>(capServerSet);
-        }
-
-        private final class LocalClient<T extends Server> implements ClientHook {
+        private final class LocalClient implements ClientHook {
 
             private CompletableFuture<java.lang.Void> resolveTask;
             private ClientHook resolved;
             private boolean blocked = false;
             private Throwable brokenException;
             private final Queue<Runnable> blockedCalls = new ArrayDeque<>();
-            private final CapabilityServerSet<T> capServerSet;
 
             LocalClient() {
-                this(null);
+                Server.this.hook = this;
             }
 
-            LocalClient(CapabilityServerSet<T> capServerSet) {
-                Server.this.hook = this;
-                this.capServerSet = capServerSet;
+            private void startPathShortening() {
                 var resolveTask = shortenPath();
                 if (resolveTask != null) {
                     this.resolveTask = resolveTask.thenAccept(cap -> {
@@ -306,19 +302,13 @@ public final class Capability {
                 }
             }
 
-            public CompletableFuture<T> getLocalServer(CapabilityServerSet<T> capServerSet) {
-                if (this.capServerSet == capServerSet) {
-                    if (this.blocked) {
-                        var promise = new CompletableFuture<T>();
-                        var server = (T)Server.this;
-                        this.blockedCalls.add(() -> promise.complete(server));
-                        return promise;
-                    }
-
-                    var server = (T)Server.this;
-                    return CompletableFuture.completedFuture(server);
+            private <T extends Server> CompletableFuture<T> getServerWhenUnblocked(T server) {
+                if (this.blocked) {
+                    var promise = new CompletableFuture<T>();
+                    this.blockedCalls.add(() -> promise.complete(server));
+                    return promise;
                 }
-                return null;
+                return CompletableFuture.completedFuture(server);
             }
         }
 
@@ -800,8 +790,17 @@ public final class Capability {
 
     public static final class CapabilityServerSet<T extends Capability.Server> {
 
+        // A live client holds its server. Weak values avoid retaining a client
+        // through the server's reference to its hook.
+        private final Map<Server.LocalClient, WeakReference<T>> servers =
+                Collections.synchronizedMap(new WeakHashMap<>());
+
         ClientHook addInternal(T server) {
-            return server.makeLocalClient(this);
+            Server owner = server;
+            var client = owner.new LocalClient();
+            servers.put(client, new WeakReference<>(server));
+            client.startPathShortening();
+            return client;
         }
 
         CompletableFuture<T> getLocalServerInternal(ClientHook hook) {
@@ -815,10 +814,12 @@ public final class Capability {
                 }
             }
 
-            if (hook.getBrand() == Server.BRAND) {
-                var promise = ((Server.LocalClient<T>)hook).getLocalServer(this);
-                if (promise != null) {
-                    return promise;
+            if (hook instanceof Server.LocalClient) {
+                var client = (Server.LocalClient) hook;
+                var ref = servers.get(client);
+                var server = ref == null ? null : ref.get();
+                if (server != null) {
+                    return client.getServerWhenUnblocked(server);
                 }
             }
 
@@ -844,8 +845,7 @@ public final class Capability {
         }
 
         CompletableFuture<T> getLocalServer(Client client) {
-            return this.getLocalServerInternal(client.getHook())
-                    .thenApply(server -> (T)server);
+            return this.getLocalServerInternal(client.getHook());
         }
     }
 }
