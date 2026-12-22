@@ -182,7 +182,6 @@ final class RpcState<VatId> {
         final int exportId;
         int refcount;
         ClientHook clientHook;
-        CompletionStage<java.lang.Void> resolveOp;
 
         Export(int exportId) {
             this.exportId = exportId;
@@ -241,6 +240,7 @@ final class RpcState<VatId> {
         }
     }
 
+    // Guard the export table and its reverse map with the exports monitor.
     private final ExportTable<Export> exports = new ExportTable<>() {
         @Override
         Export newExportable(int id) {
@@ -324,7 +324,6 @@ final class RpcState<VatId> {
         List<PipelineHook> pipelinesToRelease = new ArrayList<>();
         List<ClientHook> clientsToRelease = new ArrayList<>();
         List<CompletionStage<RpcResponse>> tailCallsToRelease = new ArrayList<>();
-        List<CompletionStage<java.lang.Void>> resolveOpsToRelease = new ArrayList<>();
 
         for (var answer: answers) {
             if (answer.redirectedResults != null) {
@@ -342,12 +341,13 @@ final class RpcState<VatId> {
             }
         }
 
-        for (var export: exports) {
-            clientsToRelease.add(export.clientHook);
-            resolveOpsToRelease.add(export.resolveOp);
-            export.clientHook = null;
-            export.resolveOp = null;
-            export.refcount = 0;
+        synchronized (exports) {
+            for (var export: exports) {
+                clientsToRelease.add(export.clientHook);
+                export.clientHook = null;
+                export.refcount = 0;
+            }
+            exportsByCap.clear();
         }
 
         for (var imp: imports) {
@@ -975,25 +975,25 @@ final class RpcState<VatId> {
             return ((RpcClient) inner).writeDescriptor(descriptor, fds);
         }
 
-        var exportId = exportsByCap.get(inner);
-        if (exportId != null) {
-            // We've already seen and exported this capability.
-            var export = exports.find(exportId);
-            export.refcount++;
-            descriptor.setSenderHosted(exportId);
-            return exportId;
-        }
+        Export export;
+        synchronized (exports) {
+            var exportId = exportsByCap.get(inner);
+            if (exportId != null) {
+                // We've already seen and exported this capability.
+                exports.find(exportId).refcount++;
+                descriptor.setSenderHosted(exportId);
+                return exportId;
+            }
 
-        // This is the first time we've seen this capability.
-        var export = exports.next();
-        export.refcount = 1;
-        export.clientHook = inner;
+            export = exports.next();
+            export.refcount = 1;
+            export.clientHook = inner;
+        }
 
         var wrapped = inner.whenMoreResolved();
         if (wrapped != null) {
-            // This is a promise.  Arrange for the `Resolve` message to be sent later.
-            export.resolveOp = this.resolveExportedPromise(export.exportId, wrapped);
             descriptor.setSenderPromise(export.exportId);
+            resolveExportedPromise(export, wrapped);
         }
         else {
             descriptor.setSenderHosted(export.exportId);
@@ -1001,62 +1001,71 @@ final class RpcState<VatId> {
         return export.exportId;
     }
 
-    CompletionStage<java.lang.Void> resolveExportedPromise(int exportId, CompletionStage<ClientHook> promise) {
-        return promise.thenCompose(resolution -> {
-            if (isDisconnected()) {
-                return CompletableFuture.completedFuture(null);
-            }
-
-            resolution = this.getInnermostClient(resolution);
-
-            var exp = exports.find(exportId);
-            assert exp != null;
-            exportsByCap.remove(exp.clientHook);
-            exp.clientHook = resolution;
-
-            if (exp.clientHook.getBrand() != this) {
-                // We're resolving to a local capability.  If we're resolving to a promise, we might be
-                // able to reuse our export table entry and avoid sending a message.
-                var more = exp.clientHook.whenMoreResolved();
-                if (more != null) {
-                    // We're replacing a promise with another local promise.  In this case, we might actually
-                    // be able to just reuse the existing export table entry to represent the new promise --
-                    // unless it already has an entry.  Let's check.
-
-                    var insertResult = exportsByCap.put(exp.clientHook, exportId);
-                    // TODO check this behaviour
-                    if (insertResult == null) {
-                        // The new promise was not already in the table, therefore the existing export table
-                        // entry has now been repurposed to represent it.  There is no need to send a resolve
-                        // message at all.  We do, however, have to start resolving the next promise.
-                        return this.resolveExportedPromise(exportId, more);
+    private void resolveExportedPromise(Export export, CompletionStage<ClientHook> promise) {
+        promise.whenComplete((resolution, failure) -> {
+            synchronized (exports) {
+                // CompletableFuture callbacks can run after Release or disconnect.
+                // The numeric ID alone cannot identify the original export.
+                if (!isActiveExport(export)) {
+                    return;
+                }
+                if (failure == null) {
+                    try {
+                        resolveExport(export, getInnermostClient(resolution));
+                        return;
+                    } catch (RuntimeException exc) {
+                        failure = exc;
                     }
                 }
+                if (isActiveExport(export)) {
+                    sendResolveFailure(export.exportId, failure);
+                }
             }
+        });
+    }
 
-            // send a Resolve message
-            int sizeHint = messageSizeHint(RpcProtocol.Resolve.factory) + CAP_DESCRIPTOR_SIZE_HINT;
-            var message = connection.newOutgoingMessage(sizeHint);
-            var resolve = message.getBody().initAs(RpcProtocol.Message.factory).initResolve();
-            resolve.setPromiseId(exportId);
-            var fds = List.<FileDescriptor>of();
-            writeDescriptor(exp.clientHook, resolve.initCap(), fds);
-            message.setFds(fds);
-            LOGGER.fine(() -> this.toString() + ": > RESOLVE export=" + exportId);
-            message.send();
-            return CompletableFuture.completedFuture(null);
-        }).whenComplete((value, exc) -> {
-            if (exc == null) {
+    // Callers must hold the exports monitor while checking or updating an export.
+    private boolean isActiveExport(Export export) {
+        return isConnected() && export.refcount > 0 && exports.find(export.exportId) == export;
+    }
+
+    private void resolveExport(Export export, ClientHook resolution) {
+        if (!isActiveExport(export)) {
+            return;
+        }
+        int exportId = export.exportId;
+        exportsByCap.remove(export.clientHook, exportId);
+        export.clientHook = resolution;
+
+        if (resolution.getBrand() != this) {
+            var more = resolution.whenMoreResolved();
+            if (more != null && exportsByCap.putIfAbsent(resolution, exportId) == null) {
+                // Keep the same export while waiting for the next promise.
+                resolveExportedPromise(export, more);
                 return;
             }
-            int sizeHint = messageSizeHint(RpcProtocol.Resolve.factory) + exceptionSizeHint(exc);
-            var message = connection.newOutgoingMessage(sizeHint);
-            var resolve = message.getBody().initAs(RpcProtocol.Message.factory).initResolve();
-            resolve.setPromiseId(exportId);
-            FromException(exc, resolve.initException());
-            LOGGER.fine(() -> this.toString() + ": > RESOLVE FAILED export=" + exportId + " msg=" + exc.getMessage());
+        }
+
+        int sizeHint = messageSizeHint(RpcProtocol.Resolve.factory) + CAP_DESCRIPTOR_SIZE_HINT;
+        var message = connection.newOutgoingMessage(sizeHint);
+        var resolve = message.getBody().initAs(RpcProtocol.Message.factory).initResolve();
+        resolve.setPromiseId(exportId);
+        var fds = List.<FileDescriptor>of();
+        writeDescriptor(resolution, resolve.initCap(), fds);
+        message.setFds(fds);
+        if (isActiveExport(export)) {
+            LOGGER.fine(() -> this.toString() + ": > RESOLVE export=" + exportId);
             message.send();
-        });
+        }
+    }
+
+    private void sendResolveFailure(int exportId, Throwable failure) {
+        var message = connection.newOutgoingMessage(messageSizeHint(RpcProtocol.Resolve.factory));
+        var resolve = message.getBody().initAs(RpcProtocol.Message.factory).initResolve();
+        resolve.setPromiseId(exportId);
+        FromException(failure, resolve.initException());
+        LOGGER.fine(() -> this.toString() + ": > RESOLVE FAILED export=" + exportId + " msg=" + failure.getMessage());
+        message.send();
     }
 
     void releaseExports(int[] exports) {
@@ -1066,21 +1075,31 @@ final class RpcState<VatId> {
     }
 
     void releaseExport(int exportId, int refcount) {
-        var export = exports.find(exportId);
-        if (export == null) {
-            assert false: "Cannot release unknown export";
-            return;
-        }
+        synchronized (exports) {
+            var export = exports.find(exportId);
+            if (export == null) {
+                assert false: "Cannot release unknown export";
+                return;
+            }
 
-        if (export.refcount < refcount) {
-            assert false: "Over-reducing export refcount. exported=" + export.refcount + ", requested=" + refcount;
-            return;
-        }
+            if (export.refcount < refcount) {
+                assert false: "Over-reducing export refcount. exported=" + export.refcount + ", requested=" + refcount;
+                return;
+            }
 
-        export.refcount -= refcount;
-        if (export.refcount == 0) {
-            exportsByCap.remove(exportId, export.clientHook);
-            exports.erase(exportId, export);
+            export.refcount -= refcount;
+            if (export.refcount == 0) {
+                exportsByCap.remove(export.clientHook, exportId);
+                export.clientHook = null;
+                exports.erase(exportId, export);
+            }
+        }
+    }
+
+    private ClientHook findExportedCapability(int exportId) {
+        synchronized (exports) {
+            var export = exports.find(exportId);
+            return export == null ? null : export.clientHook;
         }
     }
 
@@ -1113,15 +1132,15 @@ final class RpcState<VatId> {
                 return importCap(descriptor.getSenderPromise(), true, fd);
 
             case RECEIVER_HOSTED: {
-                var exp = exports.find(descriptor.getReceiverHosted());
-                if (exp == null) {
+                var cap = findExportedCapability(descriptor.getReceiverHosted());
+                if (cap == null) {
                     return Capability.newBrokenCap("invalid 'receiverHosted' export ID");
                 }
-                else if (exp.clientHook.getBrand() == this) {
-                    return new TribbleRaceBlocker(exp.clientHook);
+                else if (cap.getBrand() == this) {
+                    return new TribbleRaceBlocker(cap);
                 }
                 else {
-                    return exp.clientHook;
+                    return cap;
                 }
             }
 
@@ -1214,9 +1233,9 @@ final class RpcState<VatId> {
     ClientHook getMessageTarget(RpcProtocol.MessageTarget.Reader target) {
         switch (target.which()) {
             case IMPORTED_CAP: {
-                var exp = exports.find(target.getImportedCap());
-                if (exp != null) {
-                    return exp.clientHook;
+                var cap = findExportedCapability(target.getImportedCap());
+                if (cap != null) {
+                    return cap;
                 }
                 else {
                     assert false: "Message target is not a current export ID.";

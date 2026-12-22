@@ -417,6 +417,103 @@ public class RpcTest {
         }
     }
 
+    private static final class ExportLifetime {
+        final TestNetworkAdapter.Connection peer;
+        final RpcState<Test.TestSturdyRef.Reader> state;
+        final Capability.Client current = new Capability.Client(new RpcTestUtil.TestInterfaceImpl(new Counter()));
+        private Capability.Client bootstrap;
+        private int questionId;
+
+        ExportLifetime() {
+            var network = new TestNetwork();
+            var local = network.add("local").newConnection(false, null);
+            peer = network.add("peer").newConnection(true, null);
+            local.attach(peer);
+            state = new RpcState<>(id -> bootstrap, local, new CompletableFuture<>());
+        }
+
+        RpcProtocol.CapDescriptor.Reader export(Capability.Client cap) {
+            bootstrap = cap;
+            var request = new MessageBuilder().initRoot(RpcProtocol.Bootstrap.factory);
+            request.setQuestionId(questionId++);
+            state.handleBootstrap(request.asReader());
+            return peer.messages.remove().getBody().getAs(RpcProtocol.Message.factory)
+                    .getReturn().getResults().getCapTable().get(0);
+        }
+
+        ClientHook lookup(int exportId) {
+            var target = new MessageBuilder().initRoot(RpcProtocol.MessageTarget.factory);
+            target.setImportedCap(exportId);
+            return state.getMessageTarget(target.asReader());
+        }
+    }
+
+    @org.junit.Test
+    public void testReleasedExportIgnoresLateResolution() {
+        var lifetime = new ExportLifetime();
+        var pending = new CompletableFuture<Capability.Client>();
+        int id = lifetime.export(new Capability.Client(pending)).getSenderPromise();
+        lifetime.state.releaseExport(id, 1);
+
+        Assert.assertEquals(id, lifetime.export(lifetime.current).getSenderHosted());
+        pending.complete(new Capability.Client(new RpcTestUtil.TestInterfaceImpl(new Counter())));
+
+        Assert.assertSame(lifetime.current.getHook(), lifetime.lookup(id));
+        Assert.assertTrue(lifetime.peer.messages.isEmpty());
+    }
+
+    @org.junit.Test
+    public void testReleasedExportIgnoresLateFailure() {
+        var lifetime = new ExportLifetime();
+        var pending = new CompletableFuture<Capability.Client>();
+        var server = new RpcTestUtil.TestInterfaceImpl(new Counter()) {
+            @Override
+            public CompletableFuture<Capability.Client> shortenPath() {
+                return pending;
+            }
+        };
+        int id = lifetime.export(new Capability.Client(server)).getSenderPromise();
+        lifetime.state.releaseExport(id, 1);
+
+        Assert.assertEquals(id, lifetime.export(lifetime.current).getSenderHosted());
+        pending.completeExceptionally(RpcException.failed("Resolution failed"));
+
+        Assert.assertSame(lifetime.current.getHook(), lifetime.lookup(id));
+        Assert.assertTrue(lifetime.peer.messages.isEmpty());
+    }
+
+    @org.junit.Test
+    public void testReleasedExportIgnoresChainedResolution() {
+        var lifetime = new ExportLifetime();
+        var first = new CompletableFuture<Capability.Client>();
+        var second = new CompletableFuture<Capability.Client>();
+        int id = lifetime.export(new Capability.Client(first)).getSenderPromise();
+        var next = new Capability.Client(second);
+        first.complete(next);
+        Assert.assertSame(next.getHook(), lifetime.lookup(id));
+        Assert.assertTrue(lifetime.peer.messages.isEmpty());
+        lifetime.state.releaseExport(id, 1);
+
+        Assert.assertEquals(id, lifetime.export(lifetime.current).getSenderHosted());
+        second.complete(new Capability.Client(new RpcTestUtil.TestInterfaceImpl(new Counter())));
+
+        Assert.assertSame(lifetime.current.getHook(), lifetime.lookup(id));
+        Assert.assertTrue(lifetime.peer.messages.isEmpty());
+    }
+
+    @org.junit.Test
+    public void testDisconnectedExportIgnoresLateResolution() {
+        var lifetime = new ExportLifetime();
+        var pending = new CompletableFuture<Capability.Client>();
+        Assert.assertTrue(lifetime.export(new Capability.Client(pending)).isSenderPromise());
+        lifetime.state.disconnect(RpcException.disconnected("Test disconnected"));
+        Assert.assertTrue(lifetime.peer.messages.remove().getBody().getAs(RpcProtocol.Message.factory).isAbort());
+
+        pending.complete(lifetime.current);
+
+        Assert.assertTrue(lifetime.peer.messages.isEmpty());
+    }
+
     @org.junit.Test
     public void testPromiseResolve() {
         var client = new Test.TestMoreStuff.Client(context.connect(Test.TestSturdyRefObjectId.Tag.TEST_MORE_STUFF));
