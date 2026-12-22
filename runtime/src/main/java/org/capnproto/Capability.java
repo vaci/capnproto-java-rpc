@@ -176,12 +176,12 @@ public final class Capability {
 
             private CompletableFuture<java.lang.Void> resolveTask;
             private ClientHook resolved;
-            // Protects the streaming state and the queue of calls and lookups.
-            private final Object callLock = new Object();
+            // Check the streaming state and enqueue under the same lock. Complete
+            // waiters outside it because their continuations can call server code.
+            private final Queue<CompletableFuture<java.lang.Void>> blockedCalls = new ArrayDeque<>();
             private int activeStreams;
             private Thread dispatchThread;
             private Throwable brokenException;
-            private final Queue<Runnable> blockedCalls = new ArrayDeque<>();
             private final CapabilityServerSet<T> capServerSet;
 
             LocalClient() {
@@ -261,73 +261,60 @@ public final class Capability {
             }
 
             private <R> CompletableFuture<R> whenUnblocked(Supplier<CompletableFuture<R>> operation) {
-                boolean startDrain;
-                var currentThread = Thread.currentThread();
-                synchronized (this.callLock) {
-                    // Preserve synchronous reentry when there is no stream or queued work.
-                    if (this.activeStreams != 0 || !this.blockedCalls.isEmpty()
-                            || (this.dispatchThread != null && this.dispatchThread != currentThread)) {
-                        var pending = new CompletableFuture<R>();
-                        this.blockedCalls.add(() -> {
-                            try {
-                                operation.get().whenComplete((value, exc) -> {
-                                    if (exc == null) {
-                                        pending.complete(value);
-                                    } else {
-                                        pending.completeExceptionally(exc);
-                                    }
-                                });
-                            } catch (Throwable exc) {
-                                pending.completeExceptionally(exc);
-                            }
-                        });
-                        return pending;
+                var current = Thread.currentThread();
+                boolean reentrant;
+                synchronized (blockedCalls) {
+                    // A server may look itself up synchronously during dispatch.
+                    reentrant = dispatchThread == current;
+                    if (activeStreams > 0 || !blockedCalls.isEmpty()
+                            || (dispatchThread != null && !reentrant)) {
+                        var ready = new CompletableFuture<java.lang.Void>();
+                        blockedCalls.add(ready);
+                        return ready.thenCompose(ignored -> operation.get());
                     }
-                    startDrain = this.dispatchThread == null;
-                    this.dispatchThread = currentThread;
+                    dispatchThread = current;
                 }
                 try {
                     return operation.get();
                 } finally {
-                    if (startDrain) {
-                        this.drainBlockedCalls();
+                    if (!reentrant) {
+                        drainBlockedCalls();
                     }
-                }
-            }
-
-            private void drainBlockedCalls() {
-                // Run server code and future continuations outside the lock.
-                for (;;) {
-                    Runnable call;
-                    synchronized (this.callLock) {
-                        if (this.activeStreams != 0 || (call = this.blockedCalls.poll()) == null) {
-                            this.dispatchThread = null;
-                            return;
-                        }
-                    }
-                    call.run();
                 }
             }
 
             private void finishStreaming(Throwable exc) {
-                synchronized (this.callLock) {
+                synchronized (blockedCalls) {
                     if (exc != null) {
-                        this.brokenException = exc;
+                        brokenException = exc;
                     }
-                    --this.activeStreams;
-                    if (this.activeStreams != 0 || this.dispatchThread != null || this.blockedCalls.isEmpty()) {
+                    --activeStreams;
+                    // An inline completion leaves the queue to the current dispatcher.
+                    if (dispatchThread != null || blockedCalls.isEmpty()) {
                         return;
                     }
-                    this.dispatchThread = Thread.currentThread();
+                    dispatchThread = Thread.currentThread();
                 }
-                this.drainBlockedCalls();
+                drainBlockedCalls();
+            }
+
+            private void drainBlockedCalls() {
+                for (;;) {
+                    CompletableFuture<java.lang.Void> ready;
+                    synchronized (blockedCalls) {
+                        if (activeStreams > 0 || blockedCalls.isEmpty()) {
+                            dispatchThread = null;
+                            return;
+                        }
+                        ready = blockedCalls.remove();
+                    }
+                    ready.complete(null);
+                }
             }
 
             private CompletableFuture<java.lang.Void> callInternal(long interfaceId, short methodId, CallContextHook ctx) {
-                synchronized (this.callLock) {
-                    if (this.brokenException != null) {
-                        return CompletableFuture.failedFuture(this.brokenException);
-                    }
+                if (this.brokenException != null) {
+                    return CompletableFuture.failedFuture(this.brokenException);
                 }
 
                 var result = dispatchCall(
@@ -336,12 +323,10 @@ public final class Capability {
                 if (!result.isStreaming()) {
                     return result.promise;
                 }
-                else {
-                    synchronized (this.callLock) {
-                        ++this.activeStreams;
-                    }
-                    return result.promise.whenComplete((void_, exc) -> this.finishStreaming(exc));
+                synchronized (blockedCalls) {
+                    ++activeStreams;
                 }
+                return result.promise.whenComplete((void_, exc) -> finishStreaming(exc));
             }
 
             public CompletableFuture<T> getLocalServer(CapabilityServerSet<T> capServerSet) {
