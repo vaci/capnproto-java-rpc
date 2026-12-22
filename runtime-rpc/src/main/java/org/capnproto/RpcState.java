@@ -93,7 +93,7 @@ final class RpcState<VatId> {
     private final class QuestionRef {
 
         private final int questionId;
-        CompletableFuture<RpcResponse> response = new CompletableFuture<>();
+        final CompletableFuture<RpcResponse> response = new CompletableFuture<>();
 
         QuestionRef(int questionId) {
             this.questionId = questionId;
@@ -107,6 +107,20 @@ final class RpcState<VatId> {
         void fulfill(RpcResponse response) {
             this.response.complete(response);
             this.finish();
+        }
+
+        void fulfill(CompletableFuture<RpcResponse> redirected) {
+            // The peer has returned. Only local work remains, so release the
+            // question's self-reference on the message loop.
+            finish();
+            // The application and the pipeline already observe this response future.
+            redirected.whenComplete((result, exc) -> {
+                if (exc == null) {
+                    response.complete(result);
+                } else {
+                    response.completeExceptionally(exc);
+                }
+            });
         }
 
         private void finish() {
@@ -146,6 +160,21 @@ final class RpcState<VatId> {
 
         Answer(int answerId) {
             this.answerId = answerId;
+        }
+
+        CompletableFuture<RpcResponse> takeRedirectedResults() {
+            var results = redirectedResults;
+            redirectedResults = null;
+            // The original question now owns the local call. A subsequent Finish
+            // for this answer must release its pipeline without cancelling the call.
+            callContext = null;
+            var message = connection.newOutgoingMessage(messageSizeHint(RpcProtocol.Return.factory));
+            var ret = message.getBody().initAs(RpcProtocol.Message.factory).initReturn();
+            ret.setAnswerId(answerId);
+            ret.setReleaseParamCaps(false);
+            ret.setResultsSentElsewhere(Void.VOID);
+            message.send();
+            return results;
         }
     }
 
@@ -252,6 +281,7 @@ final class RpcState<VatId> {
     private final VatNetwork.Connection<VatId> connection;
     private final CompletableFuture<? super DisconnectInfo> disconnectFulfiller;
     private Throwable disconnected = null;
+    private CompletableFuture<IncomingRpcMessage> pendingRead;
     private final CompletableFuture<java.lang.Void> messageLoop = new CompletableFuture<>();
     // completes when the message loop exits
     private final ReferenceQueue<QuestionRef> questionRefs = new ReferenceQueue<>();
@@ -407,30 +437,52 @@ final class RpcState<VatId> {
      * Returns a CompletableFuture that, when complete, has processed one message.
      */
     public CompletableFuture<java.lang.Void> pollOnce() {
+        return pollOnce(null);
+    }
+
+    CompletableFuture<java.lang.Void> pollOnce(CompletableFuture<?> until) {
         if (isDisconnected()) {
             this.messageLoop.completeExceptionally(this.disconnected);
             return CompletableFuture.failedFuture(this.disconnected);
         }
 
-        return this.connection.receiveIncomingMessage()
-                    .thenAccept(message -> {
-                        if (message == null) {
-                            this.disconnect(RpcException.disconnected("Peer disconnected"));
-                            this.messageLoop.complete(null);
-                            return;
-                        }
-                        try {
-                            this.handleMessage(message);
-                            while (!this.lastEvals.isEmpty()) {
-                                this.lastEvals.remove().call();
-                            }
-                        }
-                        catch (Throwable rpcExc) {
-                            // either we received an Abort message from peer
-                            // or internal RpcState is bad.
-                            this.disconnect(rpcExc);
-                        }
-                    });
+        if (pendingRead == null) {
+            pendingRead = connection.receiveIncomingMessage();
+        }
+        var read = pendingRead;
+        if (until == null) {
+            pendingRead = null;
+            return read.thenAccept(this::processIncoming);
+        }
+
+        // A redirected result can complete locally without another packet. Keep
+        // the outstanding read for the next poll if the application finishes first.
+        return CompletableFuture.anyOf(read, until).handle((ignored, exc) -> {
+            if (read.isDone()) {
+                pendingRead = null;
+                processIncoming(read.join());
+            }
+            return null;
+        });
+    }
+
+    private void processIncoming(IncomingRpcMessage message) {
+        if (message == null) {
+            this.disconnect(RpcException.disconnected("Peer disconnected"));
+            this.messageLoop.complete(null);
+            return;
+        }
+        try {
+            this.handleMessage(message);
+            while (!this.lastEvals.isEmpty()) {
+                this.lastEvals.remove().call();
+            }
+        }
+        catch (Throwable rpcExc) {
+            // either we received an Abort message from peer
+            // or internal RpcState is bad.
+            this.disconnect(rpcExc);
+        }
     }
 
     public void runMessageLoop() {
@@ -661,8 +713,10 @@ final class RpcState<VatId> {
         if (questionRef == null) {
             if (callReturn.isTakeFromOtherQuestion()) {
                 var answer = this.answers.find(callReturn.getTakeFromOtherQuestion());
-                if (answer != null) {
-                    answer.redirectedResults = null;
+                if (answer != null && answer.redirectedResults != null) {
+                    var context = answer.callContext;
+                    answer.takeRedirectedResults();
+                    context.requestCancel();
                 }
             }
 
@@ -715,16 +769,10 @@ final class RpcState<VatId> {
             case TAKE_FROM_OTHER_QUESTION:
                 var other = callReturn.getTakeFromOtherQuestion();
                 var answer = answers.find(other);
-                if (answer == null) {
-                    assert false: "`Return.takeFromOtherQuestion` had invalid answer ID.";
-                    break;
+                if (answer == null || answer.redirectedResults == null) {
+                    throw new DecodeException("Return.takeFromOtherQuestion has no redirected results for " + other);
                 }
-                if (answer.redirectedResults == null) {
-                    assert false: "`Return.takeFromOtherQuestion` referenced a call that did not use `sendResultsTo.yourself`.";
-                    break;
-                }
-                questionRef.response = answer.redirectedResults;
-                answer.redirectedResults = null;
+                questionRef.fulfill(answer.takeRedirectedResults());
                 break;
 
             default:
@@ -756,6 +804,9 @@ final class RpcState<VatId> {
         // question from the table.
         var ctx = answer.callContext;
         if (ctx != null) {
+            if (answer.redirectedResults != null) {
+                answer.takeRedirectedResults();
+            }
             ctx.requestCancel();
         }
 

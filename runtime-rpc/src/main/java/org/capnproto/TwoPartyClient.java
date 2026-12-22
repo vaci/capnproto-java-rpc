@@ -38,7 +38,7 @@ public class TwoPartyClient {
 
     public <T> CompletableFuture<T> runUntil(CompletableFuture<T> done) {
         while (!done.isDone()) {
-            this.rpcSystem.runOnce();
+            this.rpcSystem.runOnce(done);
         }
         return done;
     }

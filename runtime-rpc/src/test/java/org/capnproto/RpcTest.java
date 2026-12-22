@@ -483,6 +483,135 @@ public class RpcTest {
         Assert.assertEquals(4, promise.getC().getCallSequenceRequest().send().join().getN());
     }
 
+    // Replay the optimized tail call sent by a C++ peer. Java's outgoing tail
+    // calls currently use the ordinary request/response path instead.
+    private static final class RedirectedCall {
+        final CompletableFuture<java.lang.Void> ready = new CompletableFuture<>();
+        final Test.TestTailCaller.Client.Methods.foo.Response result;
+        final TestNetworkAdapter.Connection peer;
+        final RpcState<Test.TestSturdyRef.Reader> state;
+        final int questionId;
+        static final int CALLBACK_ID = 42;
+
+        RedirectedCall() {
+            var network = new TestNetwork();
+            var client = network.add("client").newConnection(true, null);
+            peer = network.add("peer").newConnection(false, null);
+            client.attach(peer);
+            state = new RpcState<>(bootstrapFactory, client, new CompletableFuture<>());
+            var caller = new Test.TestTailCaller.Client(state.restore());
+            var bootstrap = peer.messages.remove().getBody().getAs(RpcProtocol.Message.factory).getBootstrap();
+            var reply = peer.newOutgoingMessage();
+            var ret = reply.getBody().initAs(RpcProtocol.Message.factory).initReturn();
+            ret.setAnswerId(bootstrap.getQuestionId());
+            var payload = ret.initResults();
+            payload.initCapTable(1).get(0).setSenderHosted(0);
+            payload.getContent().setAs(Capability.factory,
+                    new Capability.Client(new RpcTestUtil.TestTailCallerImpl(new Counter())));
+            reply.send();
+            state.pollOnce().join();
+
+            var request = caller.fooRequest();
+            request.getParams().setCallee(new RpcTestUtil.TestTailCalleeImpl(new Counter(), ready));
+            result = request.send();
+            var call = peer.messages.remove().getBody().getAs(RpcProtocol.Message.factory).getCall();
+            questionId = call.getQuestionId();
+
+            var callback = peer.newOutgoingMessage();
+            var forwarded = callback.getBody().initAs(RpcProtocol.Message.factory).initCall();
+            forwarded.setQuestionId(CALLBACK_ID);
+            forwarded.initTarget().setImportedCap(call.getParams().getCapTable().get(0).getSenderHosted());
+            forwarded.setInterfaceId(0xb3c49c6a6be904e6L); // TestTailCallee.foo
+            forwarded.getSendResultsTo().setYourself(Void.VOID);
+            forwarded.initParams().getContent().initAs(Test.TestTailCallee.FooParams.factory).setI(456);
+            callback.send();
+            state.pollOnce().join();
+        }
+
+        void redirect() {
+            var reply = peer.newOutgoingMessage();
+            var ret = reply.getBody().initAs(RpcProtocol.Message.factory).initReturn();
+            ret.setAnswerId(questionId);
+            ret.setReleaseParamCaps(false);
+            ret.setTakeFromOtherQuestion(CALLBACK_ID);
+            reply.send();
+            state.pollOnce().join();
+        }
+
+        void checkAcknowledgement() {
+            Assert.assertEquals(1, peer.messages.size());
+            var ret = peer.messages.remove().getBody().getAs(RpcProtocol.Message.factory).getReturn();
+            Assert.assertEquals(CALLBACK_ID, ret.getAnswerId());
+            Assert.assertTrue(ret.isResultsSentElsewhere());
+            Assert.assertFalse(ret.getReleaseParamCaps());
+        }
+
+        void finishCallback() {
+            var finish = peer.newOutgoingMessage();
+            finish.getBody().initAs(RpcProtocol.Message.factory).initFinish().setQuestionId(CALLBACK_ID);
+            finish.send();
+            Assert.assertTrue(state.pollOnce().isDone());
+            Assert.assertTrue(state.isConnected());
+        }
+    }
+
+    @org.junit.Test
+    public void testRedirectedTailCall() {
+        var call = new RedirectedCall();
+        var cap = call.result.getC();
+        call.ready.complete(null);
+        call.redirect();
+        Assert.assertTrue(call.result.isDone());
+        Assert.assertEquals(456, call.result.join().getI());
+        call.checkAcknowledgement();
+        Assert.assertTrue(cap.whenResolved().isDone());
+        var next = cap.getCallSequenceRequest().send();
+        Assert.assertTrue(next.isDone());
+        Assert.assertEquals(0, next.join().getN());
+    }
+
+    @org.junit.Test
+    public void testDeferredRedirectedTailCall() {
+        var call = new RedirectedCall();
+        call.redirect();
+        call.checkAcknowledgement();
+        Assert.assertFalse(call.result.isDone());
+        var poll = call.state.pollOnce(call.result);
+        Assert.assertFalse(poll.isDone());
+        call.ready.complete(null);
+        Assert.assertTrue(poll.isDone());
+        poll.join();
+        Assert.assertTrue(call.result.isDone());
+        Assert.assertEquals(456, call.result.join().getI());
+        // The next poll must consume the read still pending when the callback completed.
+        call.finishCallback();
+        Assert.assertTrue(call.peer.messages.isEmpty());
+    }
+
+    @org.junit.Test
+    public void testFailedRedirectedTailCall() {
+        var call = new RedirectedCall();
+        call.redirect();
+        call.checkAcknowledgement();
+        call.finishCallback();
+        var failure = RpcException.failed("callback failed");
+        call.ready.completeExceptionally(failure);
+        Assert.assertTrue(call.result.isCompletedExceptionally());
+        Assert.assertSame(failure, Assert.assertThrows(CompletionException.class, call.result::join).getCause());
+        Assert.assertTrue(call.peer.messages.isEmpty());
+    }
+
+    @org.junit.Test
+    public void testCanceledRedirectedTailCall() {
+        var call = new RedirectedCall();
+        Assert.assertThrows(CompletionException.class, call.result::close);
+        call.redirect();
+        call.checkAcknowledgement();
+        call.ready.complete(null);
+        Assert.assertTrue(call.result.isCompletedExceptionally());
+        Assert.assertTrue(call.peer.messages.isEmpty());
+    }
+
     static CompletableFuture<Test.TestCallOrder.GetCallSequenceResults.Reader> getCallSequence(
             Test.TestCallOrder.Client client, int expected) {
         var req = client.getCallSequenceRequest();
