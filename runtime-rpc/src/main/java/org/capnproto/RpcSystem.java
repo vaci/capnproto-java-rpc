@@ -60,8 +60,12 @@ public class RpcSystem<VatId extends StructReader> {
     }
 
     public void runOnce() {
+        runOnce(null);
+    }
+
+    void runOnce(CompletableFuture<?> until) {
         for (var state: this.connections.values()) {
-            state.pollOnce().join();
+            state.pollOnce(until).join();
             return;
         }
     }
