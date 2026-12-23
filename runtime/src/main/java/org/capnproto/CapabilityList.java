@@ -24,18 +24,18 @@ package org.capnproto;
 public final class CapabilityList {
     public static final class Factory extends ListFactory<Builder, Reader> {
         Factory() {super (ElementSize.POINTER); }
-        public final Reader constructReader(SegmentReader segment,
-                                            int ptr,
-                                            int elementCount, int step,
-                                            int structDataSize, short structPointerCount,
-                                            int nestingLimit) {
+        public Reader constructReader(SegmentReader segment,
+                                      int ptr,
+                                      int elementCount, int step,
+                                      int structDataSize, short structPointerCount,
+                                      int nestingLimit) {
             return new Reader(segment, ptr, elementCount, step, structDataSize, structPointerCount, nestingLimit);
         }
 
-        public final Builder constructBuilder(SegmentBuilder segment,
-                                                int ptr,
-                                                int elementCount, int step,
-                                                int structDataSize, short structPointerCount) {
+        public Builder constructBuilder(SegmentBuilder segment,
+                                        int ptr,
+                                        int elementCount, int step,
+                                        int structDataSize, short structPointerCount) {
             return new Builder(segment, ptr, elementCount, step, structDataSize, structPointerCount);
         }
     }
@@ -54,7 +54,7 @@ public final class CapabilityList {
             return _getPointerElement(Capability.factory, index);
         }
 
-        public final class Iterator implements java.util.Iterator<Capability.Client> {
+        public static final class Iterator implements java.util.Iterator<Capability.Client> {
             public Reader list;
             public int idx = 0;
             public Iterator(Reader list) {
@@ -84,21 +84,22 @@ public final class CapabilityList {
             super(segment, ptr, elementCount, step, structDataSize, structPointerCount);
         }
 
-        public final Capability.Client get(int index) {
+        public Capability.Client get(int index) {
             return _getPointerElement(Capability.factory, index);
         }
 
-        public final void set(int index, Capability.Client value) {
+        public void set(int index, Capability.Client value) {
             _setPointerElement(Capability.factory, index, value);
         }
 
-        public final Reader asReader() {
-            return new Reader(this.segment, this.ptr, this.elementCount, this.step,
-                              this.structDataSize, this.structPointerCount,
-                              Integer.MAX_VALUE);
+        public Reader asReader() {
+            return factory.constructReader(this.segment, this.capTable, this.ptr,
+                                           this.elementCount, this.step,
+                                           this.structDataSize, this.structPointerCount,
+                                           Integer.MAX_VALUE);
         }
 
-        public final class Iterator implements java.util.Iterator<Capability.Client> {
+        public static final class Iterator implements java.util.Iterator<Capability.Client> {
             public Builder list;
             public int idx = 0;
             public Iterator(Builder list) {

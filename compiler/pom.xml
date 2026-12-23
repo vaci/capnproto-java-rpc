@@ -71,8 +71,8 @@
           <executions>
 
             <execution>
-              <id>compile</id>
-              <phase>compile</phase>
+              <id>build-generator</id>
+              <phase>generate-sources</phase>
               <configuration>
                 <target>
                   <exec executable="make" failonerror="true">
