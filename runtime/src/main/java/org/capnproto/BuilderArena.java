@@ -61,7 +61,7 @@ public final class BuilderArena implements Arena {
 
         @Override
         public ClientHook extractCap(int index) {
-            return index < this.capTable.size()
+            return index >= 0 & index < this.capTable.size()
                     ? this.capTable.get(index)
                     : null;
         }
