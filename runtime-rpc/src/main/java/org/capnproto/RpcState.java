@@ -1773,7 +1773,7 @@ final class RpcState<VatId> {
 
         void dispose() {
             var imp = imports.find(this.importId);
-            if (imp != null) {
+            if (imp != null && imp.disposer == this) {
                 imp.dispose();
             }
         }
