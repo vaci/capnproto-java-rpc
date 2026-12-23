@@ -260,3 +260,10 @@ struct TestGenerics(Foo, Bar) {
   interface Interface(Qux) {
   }
 }
+
+struct TestCapabilityTableView {
+  cap @0 :TestInterface;
+  nested :group {
+    cap @1 :TestInterface;
+  }
+}

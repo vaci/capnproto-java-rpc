@@ -899,7 +899,7 @@ private:
             kj::mv(unionDiscrim.readerIsDef),
             spaces(indent), "  public ", titleCase, ".Reader get", titleCase, "() {\n",
             spaces(indent), "    return new ", scope, titleCase,
-            ".Reader(segment, data, pointers, dataSize, pointerCount, nestingLimit);\n",
+            ".Reader(segment, this.capTable, data, pointers, dataSize, pointerCount, nestingLimit);\n",
             spaces(indent), "  }\n",
             "\n"),
 
@@ -907,7 +907,7 @@ private:
               kj::mv(unionDiscrim.builderIsDef),
               spaces(indent), "  public final ", titleCase, ".Builder get", titleCase, "() {\n",
               spaces(indent), "    return new ", scope, titleCase,
-              ".Builder(segment, data, pointers, dataSize, pointerCount);\n",
+              ".Builder(segment, this.capTable, data, pointers, dataSize, pointerCount);\n",
               spaces(indent), "  }\n",
               spaces(indent), "  public final ", titleCase, ".Builder init", titleCase, "() {\n",
               unionDiscrim.set,
@@ -927,8 +927,8 @@ private:
                 }
                 KJ_UNREACHABLE;
               },
-              "  return new ", scope, titleCase,
-              ".Builder(segment, data, pointers, dataSize, pointerCount);\n",
+              spaces(indent), "    return new ", scope, titleCase,
+              ".Builder(segment, this.capTable, data, pointers, dataSize, pointerCount);\n",
               spaces(indent), "  }\n",
               "\n"),
 
@@ -1596,7 +1596,7 @@ private:
         KJ_MAP(p, typeParamVec) {
           return kj::strTree(p, "_Factory, ");
         },
-        "segment,data,pointers,dataSize,pointerCount,nestingLimit);\n",
+        "segment, null, data, pointers, dataSize, pointerCount, nestingLimit);\n",
         spaces(indent), "    }\n",
         spaces(indent), "    public final Builder", builderTypeParams, " constructBuilder(org.capnproto.SegmentBuilder segment, int data,",
         "int pointers, int dataSize, short pointerCount) {\n",
@@ -1604,7 +1604,7 @@ private:
         KJ_MAP(p, typeParamVec) {
           return kj::strTree(p, "_Factory, ");
         },
-        "segment, data, pointers, dataSize, pointerCount);\n",
+        "segment, null, data, pointers, dataSize, pointerCount);\n",
         spaces(indent), "    }\n",
         spaces(indent), "    public final org.capnproto.StructSize structSize() {\n",
         spaces(indent), "      return ", fullName, ".STRUCT_SIZE;\n",
@@ -1640,9 +1640,9 @@ private:
           KJ_MAP(p, typeParamVec) {
             return kj::strTree("org.capnproto.PointerFactory<", p, "_Builder, ?> ", p, "_Factory,");
           },
-          "org.capnproto.SegmentBuilder segment, int data, int pointers,",
+          "org.capnproto.SegmentBuilder segment, org.capnproto.CapTableBuilder capTable, int data, int pointers,",
           "int dataSize, short pointerCount){\n",
-          spaces(indent+1), "    super(segment, data, pointers, dataSize, pointerCount);\n",
+          spaces(indent+1), "    super(segment, capTable, data, pointers, dataSize, pointerCount);\n",
           KJ_MAP(p, typeParamVec) {
             return kj::strTree(spaces(indent), "      this.", p, "_Factory = ", p, "_Factory;\n");
           },
@@ -1657,7 +1657,7 @@ private:
           KJ_MAP(p, typeParamVec) {
             return kj::strTree("factory.", p, "_Factory, ");
           },
-          "segment, data, pointers, dataSize, pointerCount, 0x7fffffff);\n",
+          "segment, this.capTable, data, pointers, dataSize, pointerCount, 0x7fffffff);\n",
           spaces(indent+1), "  }\n",
           KJ_MAP(f, fieldTexts) { return kj::mv(f.builderMethodDecls); },
           spaces(indent+1), "}\n",
@@ -1672,9 +1672,9 @@ private:
           KJ_MAP(p, typeParamVec) {
             return kj::strTree("org.capnproto.PointerFactory<?,", p, "_Reader> ", p, "_Factory,");
           },
-          "org.capnproto.SegmentReader segment, int data, int pointers,",
+          "org.capnproto.SegmentReader segment, org.capnproto.CapTableReader capTable, int data, int pointers,",
           "int dataSize, short pointerCount, int nestingLimit){\n",
-          spaces(indent+1), "    super(segment, data, pointers, dataSize, pointerCount, nestingLimit);\n",
+          spaces(indent+1), "    super(segment, capTable, data, pointers, dataSize, pointerCount, nestingLimit);\n",
           KJ_MAP(p, typeParamVec) {
             return kj::strTree(spaces(indent), "      this.", p, "_Factory = ", p, "_Factory;\n");
           },
