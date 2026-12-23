@@ -795,7 +795,7 @@ public final class Capability {
             var pipelineResult = callResult.thenApply(result -> result.pipeline);
             var pipeline = new QueuedPipeline(pipelineResult);
             this.queuedCalls.add(promise);
-            return new VoidPromiseAndPipeline(pipelineResult.thenRun(() -> {}), pipeline);
+            return new VoidPromiseAndPipeline(callResult.thenCompose(result -> result.promise), pipeline);
         }
 
         @Override
