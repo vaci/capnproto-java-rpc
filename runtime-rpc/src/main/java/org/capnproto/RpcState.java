@@ -314,6 +314,8 @@ final class RpcState<VatId> {
         }
 
         var networkExc = RpcException.disconnected(exc.getMessage());
+        // Inline callbacks must observe the disconnected state.
+        this.disconnected = networkExc;
 
         // All current questions complete with exceptions.
         for (var question: questions) {
@@ -326,6 +328,7 @@ final class RpcState<VatId> {
         List<PipelineHook> pipelinesToRelease = new ArrayList<>();
         List<ClientHook> clientsToRelease = new ArrayList<>();
         List<CompletionStage<RpcResponse>> tailCallsToRelease = new ArrayList<>();
+        List<RpcCallContext> contextsToCancel = new ArrayList<>();
 
         for (var answer: answers) {
             if (answer.redirectedResults != null) {
@@ -339,8 +342,12 @@ final class RpcState<VatId> {
             }
 
             if (answer.callContext != null) {
-                answer.callContext.requestCancel();
+                contextsToCancel.add(answer.callContext);
             }
+        }
+        // Cancellation callbacks can erase answers, so run them after iteration.
+        for (var context: contextsToCancel) {
+            context.requestCancel();
         }
 
         synchronized (exports) {
@@ -404,7 +411,6 @@ final class RpcState<VatId> {
             //return CompletableFuture.failedFuture(ioExc);
         });
 
-        this.disconnected = networkExc;
         this.disconnectFulfiller.complete(new DisconnectInfo(shutdownPromise));
 
         for (var pipeline: pipelinesToRelease) {
@@ -426,6 +432,10 @@ final class RpcState<VatId> {
     }
 
     ClientHook restore() {
+        // Bootstrap requests must fail locally once disconnection starts.
+        if (isDisconnected()) {
+            return Capability.newBrokenCap(this.disconnected);
+        }
         var question = questions.next();
         question.isAwaitingReturn = true;
         var questionRef = question.selfRef;
