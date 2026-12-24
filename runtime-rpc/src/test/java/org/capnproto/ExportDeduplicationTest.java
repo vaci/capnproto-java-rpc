@@ -106,7 +106,7 @@ public class ExportDeduplicationTest {
         @SuppressWarnings("unchecked")
         Fixture() throws ReflectiveOperationException {
             writeDescriptor = RpcState.class.getDeclaredMethod("writeDescriptor",
-                    ClientHook.class, RpcProtocol.CapDescriptor.Builder.class, List.class);
+                    ClientHook.class, RpcProtocol.CapDescriptor.Builder.class, List.class, List.class);
             writeDescriptor.setAccessible(true);
             Field exportsField = RpcState.class.getDeclaredField("exports");
             exportsField.setAccessible(true);
@@ -120,9 +120,12 @@ public class ExportDeduplicationTest {
             var message = new MessageBuilder();
             var root = message.getRoot(AnyPointer.factory);
             var builder = root.initAs(RpcProtocol.CapDescriptor.factory);
+            var afterSend = new ArrayList<Runnable>();
             var id = (Integer) writeDescriptor.invoke(rpc, cap, builder,
-                    new ArrayList<FileDescriptor>());
+                    new ArrayList<FileDescriptor>(), afterSend);
             assertNotNull(id);
+            // These descriptor-only tests simulate the enclosing message having been sent.
+            afterSend.forEach(Runnable::run);
             return new Descriptor(id, root.asReader().getAs(RpcProtocol.CapDescriptor.factory));
         }
 
