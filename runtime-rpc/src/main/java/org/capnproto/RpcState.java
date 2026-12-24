@@ -375,10 +375,16 @@ final class RpcState<VatId> {
         var shutdownPromise = this.connection.shutdown()
                 .exceptionally(ioExc -> {
 
+            /*
+            The transport must report asynchronous I/O failures wrapped in
+            a CompletionException, rather than exposing a raw IOException.
+            This assertion checks the transport's exception-reporting contract,
+            not the absence of I/O failures during shutdown.
+            */
             assert !(ioExc instanceof IOException);
 
             if (ioExc instanceof RpcException) {
-                var rpcExc = (RpcException)exc;
+                var rpcExc = (RpcException)ioExc;
 
                 // Don't report disconnects as an error
                 if (rpcExc.getType() == RpcException.Type.DISCONNECTED) {
