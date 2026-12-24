@@ -625,7 +625,8 @@ final class RpcState<VatId> {
         var fds = List.<FileDescriptor>of();
         response.setFds(List.of());
 
-        answer.resultExports = writeDescriptors(caps, payload, fds);
+        var afterSend = new ArrayList<Runnable>();
+        answer.resultExports = writeDescriptors(caps, payload, fds, afterSend);
         assert answer.pipeline == null;
         answer.pipeline = ops -> ops.length == 0
                 ? capHook
@@ -633,6 +634,7 @@ final class RpcState<VatId> {
 
         LOGGER.fine(() -> this.toString() + ": > RETURN answer=" + answerId);
         response.send();
+        afterSend.forEach(Runnable::run);
 
         assert answer.active;
         assert answer.resultExports != null;
@@ -956,7 +958,8 @@ final class RpcState<VatId> {
         }
     }
 
-    private int[] writeDescriptors(ClientHook[] capTable, RpcProtocol.Payload.Builder payload, List<FileDescriptor> fds) {
+    private int[] writeDescriptors(ClientHook[] capTable, RpcProtocol.Payload.Builder payload,
+                                   List<FileDescriptor> fds, List<Runnable> afterSend) {
         if (capTable.length == 0) {
             return new int[0];
         }
@@ -970,7 +973,7 @@ final class RpcState<VatId> {
                 continue;
             }
 
-            var exportId = writeDescriptor(cap, capTableBuilder.get(ii), fds);
+            var exportId = writeDescriptor(cap, capTableBuilder.get(ii), fds, afterSend);
             if (exportId != null) {
                 exports.add(exportId);
             }
@@ -981,7 +984,8 @@ final class RpcState<VatId> {
                 .toArray();
     }
 
-    private Integer writeDescriptor(ClientHook cap, RpcProtocol.CapDescriptor.Builder descriptor, List<FileDescriptor> fds) {
+    private Integer writeDescriptor(ClientHook cap, RpcProtocol.CapDescriptor.Builder descriptor,
+                                    List<FileDescriptor> fds, List<Runnable> afterSend) {
         ClientHook inner = cap;
         for (;;) {
             var resolved = inner.getResolved();
@@ -999,7 +1003,7 @@ final class RpcState<VatId> {
         }
 
         if (inner.getBrand() == this) {
-            return ((RpcState<?>.RpcClient) inner).writeDescriptor(descriptor, fds);
+            return ((RpcState<?>.RpcClient) inner).writeDescriptor(descriptor, fds, afterSend);
         }
 
         Export export;
@@ -1027,7 +1031,8 @@ final class RpcState<VatId> {
         }
         if (wrapped != null) {
             descriptor.setSenderPromise(export.exportId);
-            resolveExportedPromise(export, wrapped);
+            // An already-completed promise must not send Resolve before its descriptor.
+            afterSend.add(() -> resolveExportedPromise(export, wrapped));
         }
         else {
             descriptor.setSenderHosted(export.exportId);
@@ -1091,11 +1096,14 @@ final class RpcState<VatId> {
         var resolve = message.getBody().initAs(RpcProtocol.Message.factory).initResolve();
         resolve.setPromiseId(exportId);
         var fds = List.<FileDescriptor>of();
-        writeDescriptor(resolution, resolve.initCap(), fds);
+        // A Resolve message can itself introduce another promise.
+        var afterSend = new ArrayList<Runnable>();
+        writeDescriptor(resolution, resolve.initCap(), fds, afterSend);
         message.setFds(fds);
         if (isActiveExport(export)) {
             LOGGER.fine(() -> this.toString() + ": > RESOLVE export=" + exportId);
             message.send();
+            afterSend.forEach(Runnable::run);
         }
     }
 
@@ -1373,7 +1381,8 @@ final class RpcState<VatId> {
         int[] send() {
             var capTable = this.capTable.getTable();
             var fds = List.<FileDescriptor>of();
-            var exports = writeDescriptors(capTable, payload, fds);
+            var afterSend = new ArrayList<Runnable>();
+            var exports = writeDescriptors(capTable, payload, fds, afterSend);
             // TODO process FDs
             message.setFds(fds);
 
@@ -1385,6 +1394,7 @@ final class RpcState<VatId> {
             }
 
             message.send();
+            afterSend.forEach(Runnable::run);
             return exports;
         }
     }
@@ -1720,7 +1730,8 @@ final class RpcState<VatId> {
 
     abstract class RpcClient implements ClientHook {
 
-        public abstract Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder descriptor, List<FileDescriptor> fds);
+        public abstract Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder descriptor,
+                                                List<FileDescriptor> fds, List<Runnable> afterSend);
 
         public abstract ClientHook writeTarget(RpcProtocol.MessageTarget.Builder target);
 
@@ -1826,7 +1837,8 @@ final class RpcState<VatId> {
         QuestionRef sendInternal(boolean isTailCall) {
             // TODO refactor
             var fds = List.<FileDescriptor>of();
-            var exports = writeDescriptors(capTable.getTable(), callBuilder.getParams(), fds);
+            var afterSend = new ArrayList<Runnable>();
+            var exports = writeDescriptors(capTable.getTable(), callBuilder.getParams(), fds, afterSend);
             message.setFds(fds);
             var question = questions.next();
             question.isAwaitingReturn = true;
@@ -1842,6 +1854,8 @@ final class RpcState<VatId> {
             try {
                 LOGGER.fine(() -> RpcState.this.toString() + ": > CALL question=" + question.id);
                 message.send();
+                // Do not register resolutions if sending the introducing call throws.
+                afterSend.forEach(Runnable::run);
             } catch (Exception exc) {
                 question.isAwaitingReturn = false;
                 question.skipFinish = true;
@@ -1907,7 +1921,8 @@ final class RpcState<VatId> {
         }
 
         @Override
-        public Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder descriptor, List<FileDescriptor> fds) {
+        public Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder descriptor,
+                                       List<FileDescriptor> fds, List<Runnable> afterSend) {
             descriptor.setReceiverHosted(this.importRef.importId);
             return null;
         }
@@ -1986,9 +2001,10 @@ final class RpcState<VatId> {
         }
 
         @Override
-        public Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder target, List<FileDescriptor> fds) {
+        public Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder target,
+                                       List<FileDescriptor> fds, List<Runnable> afterSend) {
             this.receivedCall = true;
-            return RpcState.this.writeDescriptor(this.cap, target, fds);
+            return RpcState.this.writeDescriptor(this.cap, target, fds, afterSend);
         }
 
         @Override
@@ -2130,7 +2146,8 @@ final class RpcState<VatId> {
         }
 
         @Override
-        public Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder descriptor, List<FileDescriptor> fds) {
+        public Integer writeDescriptor(RpcProtocol.CapDescriptor.Builder descriptor,
+                                       List<FileDescriptor> fds, List<Runnable> afterSend) {
             var promisedAnswer = descriptor.initReceiverAnswer();
             promisedAnswer.setQuestionId(questionRef.questionId);
             FromPipelineOps(ops, promisedAnswer);
