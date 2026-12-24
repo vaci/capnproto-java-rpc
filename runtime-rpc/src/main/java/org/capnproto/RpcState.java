@@ -182,6 +182,7 @@ final class RpcState<VatId> {
         final int exportId;
         int refcount;
         ClientHook clientHook;
+        boolean awaitingResolution;
 
         Export(int exportId) {
             this.exportId = exportId;
@@ -976,21 +977,28 @@ final class RpcState<VatId> {
         }
 
         Export export;
+        CompletionStage<ClientHook> wrapped;
         synchronized (exports) {
             var exportId = exportsByCap.get(inner);
             if (exportId != null) {
                 // We've already seen and exported this capability.
-                exports.find(exportId).refcount++;
-                descriptor.setSenderHosted(exportId);
+                var existing = exports.find(exportId);
+                existing.refcount++;
+                if (existing.awaitingResolution) {
+                    descriptor.setSenderPromise(exportId);
+                } else {
+                    descriptor.setSenderHosted(exportId);
+                }
                 return exportId;
             }
 
+            wrapped = inner.whenMoreResolved();
             export = exports.next();
             export.refcount = 1;
             export.clientHook = inner;
+            export.awaitingResolution = wrapped != null;
+            exportsByCap.put(inner, export.exportId);
         }
-
-        var wrapped = inner.whenMoreResolved();
         if (wrapped != null) {
             descriptor.setSenderPromise(export.exportId);
             resolveExportedPromise(export, wrapped);
@@ -1018,6 +1026,9 @@ final class RpcState<VatId> {
                     }
                 }
                 if (isActiveExport(export)) {
+                    // A resolved promise ID must not be advertised again.
+                    exportsByCap.remove(export.clientHook, export.exportId);
+                    export.awaitingResolution = false;
                     sendResolveFailure(export.exportId, failure);
                 }
             }
@@ -1046,6 +1057,9 @@ final class RpcState<VatId> {
             }
         }
 
+        // This is a terminal resolution of this export ID. The old entry
+        // remains callable until released, but is no longer in the reverse map.
+        export.awaitingResolution = false;
         int sizeHint = messageSizeHint(RpcProtocol.Resolve.factory) + CAP_DESCRIPTOR_SIZE_HINT;
         var message = connection.newOutgoingMessage(sizeHint);
         var resolve = message.getBody().initAs(RpcProtocol.Message.factory).initResolve();
