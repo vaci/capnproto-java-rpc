@@ -9,6 +9,7 @@ import java.lang.ref.WeakReference;
 import java.nio.channels.ClosedChannelException;
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -457,17 +458,26 @@ final class RpcState<VatId> {
             pendingRead = connection.receiveIncomingMessage();
         }
         var read = pendingRead;
-        if (until == null) {
-            pendingRead = null;
-            return read.thenAccept(this::processIncoming);
-        }
 
         // A redirected result can complete locally without another packet. Keep
         // the outstanding read for the next poll if the application finishes first.
-        return CompletableFuture.anyOf(read, until).handle((ignored, exc) -> {
+        var ready = until == null ? read : CompletableFuture.anyOf(read, until);
+        return ready.handle((ignored, exc) -> {
             if (read.isDone()) {
                 pendingRead = null;
-                processIncoming(read.join());
+                IncomingRpcMessage message;
+                try {
+                    // The read is complete, so join cannot block. Inspect the
+                    // read itself: anyOf may have completed because of until.
+                    message = read.join();
+                }
+                catch (CompletionException | CancellationException failure) {
+                    // Reject outstanding questions before stopping the poll loop.
+                    this.disconnect(failure);
+                    this.messageLoop.completeExceptionally(this.disconnected);
+                    throw failure;
+                }
+                processIncoming(message);
             }
             return null;
         });
