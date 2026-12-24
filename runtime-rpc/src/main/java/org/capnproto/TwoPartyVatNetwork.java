@@ -11,6 +11,7 @@ public class TwoPartyVatNetwork
                    VatNetwork.Connection<RpcTwoPartyProtocol.VatId.Reader> {
 
     private CompletableFuture<java.lang.Void> previousWrite = CompletableFuture.completedFuture(null);
+    private final CompletableFuture<IncomingRpcMessage> writeFailure = new CompletableFuture<>();
     private final CompletableFuture<java.lang.Void> disconnectPromise = new CompletableFuture<>();
     private final AsynchronousByteChannel channel;
     private final RpcTwoPartyProtocol.Side side;
@@ -61,9 +62,15 @@ public class TwoPartyVatNetwork
 
     @Override
     public CompletableFuture<IncomingRpcMessage> receiveIncomingMessage() {
-        return Serialize.readAsync(channel)
+        if (this.writeFailure.isDone()) {
+            return this.writeFailure.copy();
+        }
+        var read = Serialize.readAsync(channel)
                 .thenApply(reader -> (IncomingRpcMessage) new IncomingMessage(reader))
                 .exceptionally(exc -> null);
+        // Wake the RPC receive loop on a write failure, even if the peer stays silent.
+        return CompletableFuture.anyOf(this.writeFailure, read)
+                .thenApply(IncomingRpcMessage.class::cast);
     }
 
     @Override
@@ -109,6 +116,13 @@ public class TwoPartyVatNetwork
 
     private synchronized void write(MessageBuilder message) {
         this.previousWrite = this.previousWrite.thenCompose(void_ -> Serialize.writeAsync(channel, message));
+        // Publish the new write chain before notifying RPC state: completion can
+        // run inline and trigger shutdown, which consumes previousWrite.
+        this.previousWrite.whenComplete((void_, exc) -> {
+            if (exc != null) {
+                this.writeFailure.completeExceptionally(exc);
+            }
+        });
     }
 
     final class OutgoingMessage implements OutgoingRpcMessage {
