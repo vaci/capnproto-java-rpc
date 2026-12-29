@@ -424,7 +424,7 @@ public final class Capability {
 
     private static class LocalRequest implements RequestHook {
 
-        private final MessageBuilder message = new MessageBuilder();
+        private MessageBuilder message = new MessageBuilder();
         private final long interfaceId;
         private final short methodId;
         private final ClientHook client;
@@ -438,6 +438,12 @@ public final class Capability {
 
         @Override
         public RemotePromise<AnyPointer.Reader> send() {
+            var message = this.message;
+            if (message == null) {
+                throw new IllegalStateException("Request has already been sent");
+            }
+            // Consume before submission can fail or re-enter this request.
+            this.message = null;
             var cancel = new CompletableFuture<java.lang.Void>();
             var context = new LocalCallContext(message, client, cancel, this.callRelease);
             var promiseAndPipeline = client.call(interfaceId, methodId, context);
@@ -446,9 +452,11 @@ public final class Capability {
                 return context.response;
             });
 
-            this.callRelease.complete(null);
             assert promiseAndPipeline.pipeline != null;
-            return new RemotePromise<>(promise, promiseAndPipeline.pipeline);
+            var result = new RemotePromise<>(promise, promiseAndPipeline.pipeline);
+            // Construct the response and pipeline handles before releasing local dispatch.
+            this.callRelease.complete(null);
+            return result;
         }
 
         @Override
